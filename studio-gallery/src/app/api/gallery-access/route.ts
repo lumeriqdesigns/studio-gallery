@@ -58,8 +58,8 @@ export async function POST(request: Request) {
 
     const photoRows = (photos || []) as { id: string; storage_path: string; thumbnail_path: string | null; watermarked_path: string | null }[]
     // Without free downloads, the clean preview never leaves the server.
-    const useMarked = (photo: { watermarked_path: string | null }) => !gallery.allow_downloads && Boolean(photo.watermarked_path)
-    const previewPaths = photoRows.map((photo) => (useMarked(photo) ? photo.watermarked_path! : photo.thumbnail_path || photo.storage_path))
+    const shouldSendMarked = (photo: { watermarked_path: string | null }) => !gallery.allow_downloads && Boolean(photo.watermarked_path)
+    const previewPaths = photoRows.map((photo) => (shouldSendMarked(photo) ? photo.watermarked_path! : photo.thumbnail_path || photo.storage_path))
     const { data: signedPreviews, error: signingError } = previewPaths.length
       ? await supabase.storage.from('gallery-photos').createSignedUrls(previewPaths, SIGNED_URL_TTL_SECONDS)
       : { data: [], error: null }
@@ -69,7 +69,7 @@ export async function POST(request: Request) {
     }
     const signedAssets = photoRows.map((photo, index) => [
       photo.id,
-      { preview: signedPreviews?.[index]?.signedUrl || '', original: '', marked: useMarked(photo) },
+      { preview: signedPreviews?.[index]?.signedUrl || '', original: '', marked: shouldSendMarked(photo) },
     ] as const)
 
     // A missing cover is not an error: the page falls back to the first photo.
