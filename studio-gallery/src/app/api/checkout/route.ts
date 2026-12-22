@@ -10,6 +10,13 @@ type RequestedItem = {
   quantity?: unknown
 }
 
+type GalleryCheckoutRow = {
+  id: string
+  is_published: boolean
+  allow_downloads: boolean
+  expires_at: string | null
+}
+
 export async function POST(request: Request) {
   let admin: ReturnType<typeof createSupabaseClient> | null = null
   let orderId: string | null = null
@@ -19,7 +26,7 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => null)
     const galleryId = typeof body?.galleryId === 'string' ? body.galleryId : ''
     const accessToken = typeof body?.accessToken === 'string' ? body.accessToken : ''
-    const requestedItems = Array.isArray(body?.items) ? body.items as RequestedItem[] : []
+    const requestedItems = Array.isArray(body?.items) ? (body.items as RequestedItem[]) : []
 
     if (!galleryId || !accessToken || requestedItems.length < 1 || requestedItems.length > 100) {
       return NextResponse.json({ error: 'Your cart is invalid. Please review it and try again.' }, { status: 400 })
@@ -36,8 +43,9 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Unlock the gallery before checking out.' }, { status: 401 })
     }
     const expectedSignature = createHmac('sha256', serviceKey).update(tokenPayload).digest('base64url')
-    const validSignature = suppliedSignature.length === expectedSignature.length
-      && timingSafeEqual(Buffer.from(suppliedSignature), Buffer.from(expectedSignature))
+    const validSignature =
+      suppliedSignature.length === expectedSignature.length &&
+      timingSafeEqual(Buffer.from(suppliedSignature), Buffer.from(expectedSignature))
     if (!validSignature) {
       return NextResponse.json({ error: 'Your gallery access has expired. Reopen the gallery.' }, { status: 401 })
     }
@@ -51,19 +59,34 @@ export async function POST(request: Request) {
       auth: { autoRefreshToken: false, persistSession: false },
     })
 
-    const { data: gallery, error: galleryError } = await admin
+    const { data, error: galleryError } = await admin
       .from('galleries')
       .select('id, is_published, allow_downloads, expires_at')
       .eq('id', galleryId)
       .eq('is_published', true)
       .maybeSingle()
 
-    if (galleryError || !gallery || gallery.id !== tokenGalleryId || (gallery.expires_at && new Date(gallery.expires_at) <= new Date())) {
+    const gallery = data as GalleryCheckoutRow | null
+
+    if (
+      galleryError ||
+      !gallery ||
+      gallery.id !== tokenGalleryId ||
+      (gallery.expires_at && new Date(gallery.expires_at) <= new Date())
+    ) {
       return NextResponse.json({ error: 'This gallery is unavailable for checkout.' }, { status: 404 })
     }
 
-    const products = new Map<string, (typeof PRINT_PRODUCTS)[number]>(PRINT_PRODUCTS.map((product) => [product.id, product] as const))
-    const normalizedItems: { photo_id: string; product_id: string; description: string; quantity: number; unit_price: number }[] = []
+    const products = new Map<string, (typeof PRINT_PRODUCTS)[number]>(
+      PRINT_PRODUCTS.map((product) => [product.id, product] as const)
+    )
+    const normalizedItems: {
+      photo_id: string
+      product_id: string
+      description: string
+      quantity: number
+      unit_price: number
+    }[] = []
 
     for (const item of requestedItems) {
       if (typeof item.photo_id !== 'string' || typeof item.product_id !== 'string') {
@@ -74,7 +97,10 @@ export async function POST(request: Request) {
       }
       const product = products.get(item.product_id as (typeof PRINT_PRODUCTS)[number]['id'])
       if (!product || (product.id === 'digital' && !gallery.allow_downloads)) {
-        return NextResponse.json({ error: 'One or more selected products are not available for this gallery.' }, { status: 400 })
+        return NextResponse.json(
+          { error: 'One or more selected products are not available for this gallery.' },
+          { status: 400 }
+        )
       }
       normalizedItems.push({
         photo_id: item.photo_id,
@@ -113,7 +139,7 @@ export async function POST(request: Request) {
       .single()
 
     if (orderError || !order) throw orderError || new Error('Unable to create your order.')
-    orderId = order.id
+    orderId = (order as { id: string }).id
 
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || new URL(request.url).origin
     const stripe = getStripe()
@@ -134,7 +160,7 @@ export async function POST(request: Request) {
       })),
       metadata: {
         type: 'order',
-        order_id: order.id,
+        order_id: orderId,
         gallery_id: galleryId,
         brand: 'Lumeriq Visuals',
       },
@@ -146,7 +172,7 @@ export async function POST(request: Request) {
     const { error: updateError } = await admin
       .from('orders')
       .update({ stripe_checkout_session_id: session.id })
-      .eq('id', order.id)
+      .eq('id', orderId)
     if (updateError) throw updateError
 
     return NextResponse.json({ url: session.url })
