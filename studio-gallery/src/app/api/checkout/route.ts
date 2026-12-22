@@ -17,6 +17,19 @@ type GalleryCheckoutRow = {
   expires_at: string | null
 }
 
+type OrderInsert = {
+  gallery_id: string
+  status: 'pending'
+  line_items: {
+    photo_id: string
+    product_id: string
+    description: string
+    quantity: number
+    unit_price: number
+  }[]
+  amount_total: number
+}
+
 export async function POST(request: Request) {
   let admin: ReturnType<typeof createSupabaseClient> | null = null
   let orderId: string | null = null
@@ -59,14 +72,15 @@ export async function POST(request: Request) {
       auth: { autoRefreshToken: false, persistSession: false },
     })
 
-    const { data, error: galleryError } = await admin
+    // ── Gallery lookup ──────────────────────────────────────────────────────
+    const { data: galleryData, error: galleryError } = await admin
       .from('galleries')
       .select('id, is_published, allow_downloads, expires_at')
       .eq('id', galleryId)
       .eq('is_published', true)
       .maybeSingle()
 
-    const gallery = data as GalleryCheckoutRow | null
+    const gallery = galleryData as GalleryCheckoutRow | null
 
     if (
       galleryError ||
@@ -77,6 +91,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'This gallery is unavailable for checkout.' }, { status: 404 })
     }
 
+    // ── Normalize cart items ────────────────────────────────────────────────
     const products = new Map<string, (typeof PRINT_PRODUCTS)[number]>(
       PRINT_PRODUCTS.map((product) => [product.id, product] as const)
     )
@@ -111,6 +126,7 @@ export async function POST(request: Request) {
       })
     }
 
+    // ── Validate photos belong to gallery ───────────────────────────────────
     const photoIds = [...new Set(normalizedItems.map((item) => item.photo_id))]
     const { data: validPhotos, error: photosError } = await admin
       .from('photos')
@@ -118,7 +134,7 @@ export async function POST(request: Request) {
       .eq('gallery_id', galleryId)
       .in('id', photoIds)
 
-    if (photosError || !validPhotos || validPhotos.length !== photoIds.length) {
+    if (photosError || !validPhotos || (validPhotos as { id: string }[]).length !== photoIds.length) {
       return NextResponse.json({ error: 'One or more photographs do not belong to this gallery.' }, { status: 400 })
     }
 
@@ -127,20 +143,24 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'The cart total is invalid.' }, { status: 400 })
     }
 
-    const { data: order, error: orderError } = await admin
+    // ── Create order ────────────────────────────────────────────────────────
+    const orderPayload: OrderInsert = {
+      gallery_id: galleryId,
+      status: 'pending',
+      line_items: normalizedItems,
+      amount_total: amountTotal,
+    }
+
+    const { data: orderData, error: orderError } = await admin
       .from('orders')
-      .insert({
-        gallery_id: galleryId,
-        status: 'pending',
-        line_items: normalizedItems,
-        amount_total: amountTotal,
-      })
+      .insert(orderPayload as never) // cast needed because client is untyped
       .select('id')
       .single()
 
-    if (orderError || !order) throw orderError || new Error('Unable to create your order.')
-    orderId = (order as { id: string }).id
+    if (orderError || !orderData) throw orderError || new Error('Unable to create your order.')
+    orderId = (orderData as { id: string }).id
 
+    // ── Stripe Checkout Session ─────────────────────────────────────────────
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || new URL(request.url).origin
     const stripe = getStripe()
     const session = await stripe.checkout.sessions.create({
@@ -169,10 +189,13 @@ export async function POST(request: Request) {
     })
 
     checkoutSessionCreated = true
+
+    // ── Attach Stripe session id to order ───────────────────────────────────
     const { error: updateError } = await admin
       .from('orders')
-      .update({ stripe_checkout_session_id: session.id })
+      .update({ stripe_checkout_session_id: session.id } as never)
       .eq('id', orderId)
+
     if (updateError) throw updateError
 
     return NextResponse.json({ url: session.url })
